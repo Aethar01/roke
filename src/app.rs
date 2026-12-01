@@ -813,6 +813,8 @@ pub struct App {
     last_file_stamp: Option<FileStamp>,
     last_config_stamp: Option<FileStamp>,
     last_local_config_stamp: Option<FileStamp>,
+    watched_global_imports: Vec<(PathBuf, Option<FileStamp>)>,
+    watched_local_imports: Vec<(PathBuf, Option<FileStamp>)>,
     dirty: bool,
 }
 
@@ -851,6 +853,30 @@ impl App {
         let last_file_stamp = storage_path.as_deref().and_then(file_stamp);
         let last_config_stamp = config_path.as_deref().and_then(file_stamp);
         let last_local_config_stamp = local_config_path.as_deref().and_then(file_stamp);
+        let watched_global_imports = config_path
+            .as_deref()
+            .map(|p| {
+                AppConfig::collect_imported_paths(p, false)
+                    .into_iter()
+                    .map(|ip| {
+                        let st = file_stamp(&ip);
+                        (ip, st)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let watched_local_imports = local_config_path
+            .as_deref()
+            .map(|p| {
+                AppConfig::collect_imported_paths(p, true)
+                    .into_iter()
+                    .map(|ip| {
+                        let st = file_stamp(&ip);
+                        (ip, st)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let initial_view = match config
             .default_view
             .as_deref()
@@ -921,6 +947,8 @@ impl App {
             last_file_stamp,
             last_config_stamp,
             last_local_config_stamp,
+            watched_global_imports,
+            watched_local_imports,
             dirty: false,
         }
     }
@@ -1446,24 +1474,42 @@ impl App {
         changed
     }
 
-    /// Watch `config.toml` (and project-local `.roke.toml` if present) and hot-reload settings on change.
+    /// Watch `config.toml` (and project-local `.roke.toml` plus any imported configs) and hot-reload settings on change.
     pub fn reload_config_if_changed(&mut self) -> bool {
         let Some(path) = self.config_path.clone() else {
             return false;
         };
         let current_stamp = file_stamp(&path);
         let current_local_stamp = self.local_config_path.as_deref().and_then(file_stamp);
+        let global_import_changed = self
+            .watched_global_imports
+            .iter()
+            .any(|(p, prev)| file_stamp(p) != *prev);
+        let local_import_changed = self
+            .watched_local_imports
+            .iter()
+            .any(|(p, prev)| file_stamp(p) != *prev);
+
         if current_stamp == self.last_config_stamp
             && current_local_stamp == self.last_local_config_stamp
+            && !global_import_changed
+            && !local_import_changed
         {
             return false;
         }
-        let local_changed = current_local_stamp != self.last_local_config_stamp;
+        let local_changed =
+            current_local_stamp != self.last_local_config_stamp || local_import_changed;
         self.last_config_stamp = current_stamp;
         self.last_local_config_stamp = current_local_stamp;
-        let global_res = AppConfig::load_or_default(&path);
+        for (p, st) in &mut self.watched_global_imports {
+            *st = file_stamp(p);
+        }
+        for (p, st) in &mut self.watched_local_imports {
+            *st = file_stamp(p);
+        }
+        let global_res = AppConfig::load_or_default_with_files(&path);
         let res = if self.local_config_path.is_some() || self.isolate_sync_peers {
-            AppConfig::load_with_local_overlay(
+            AppConfig::load_with_local_overlay_with_files(
                 &path,
                 self.local_config_path.as_deref(),
                 self.isolate_sync_peers,
@@ -1472,15 +1518,32 @@ impl App {
             global_res.clone()
         };
         match res {
-            Ok(cfg) => {
+            Ok(loaded) => {
+                let cfg = loaded.config;
+                self.watched_global_imports = loaded
+                    .global_imports
+                    .into_iter()
+                    .map(|ip| {
+                        let st = file_stamp(&ip);
+                        (ip, st)
+                    })
+                    .collect();
+                self.watched_local_imports = loaded
+                    .local_imports
+                    .into_iter()
+                    .map(|ip| {
+                        let st = file_stamp(&ip);
+                        (ip, st)
+                    })
+                    .collect();
                 self.theme = cfg.resolved_theme();
                 self.editor_label = editor_display_name(cfg.editor.as_deref());
                 self.editor_config = cfg.editor;
                 self.sync_config = cfg.sync.clone();
                 if let Some(db) = &mut self.dual_board {
                     db.project_sync_config = cfg.sync;
-                    if let Ok(global_cfg) = global_res {
-                        db.global_sync_config = global_cfg.sync;
+                    if let Ok(global_loaded) = global_res {
+                        db.global_sync_config = global_loaded.config.sync;
                     }
                 }
                 self.set_message(if local_changed {
@@ -1491,6 +1554,29 @@ impl App {
                 true
             }
             Err(err) => {
+                // Best-effort refresh of watched imports so newly added broken imports are also watched.
+                let new_global = AppConfig::collect_imported_paths(&path, false);
+                if !new_global.is_empty() {
+                    self.watched_global_imports = new_global
+                        .into_iter()
+                        .map(|ip| {
+                            let st = file_stamp(&ip);
+                            (ip, st)
+                        })
+                        .collect();
+                }
+                if let Some(lp) = self.local_config_path.as_deref() {
+                    let new_local = AppConfig::collect_imported_paths(lp, true);
+                    if !new_local.is_empty() {
+                        self.watched_local_imports = new_local
+                            .into_iter()
+                            .map(|ip| {
+                                let st = file_stamp(&ip);
+                                (ip, st)
+                            })
+                            .collect();
+                    }
+                }
                 self.set_message(format!("Config reload error: {err}"));
                 true
             }
@@ -4415,6 +4501,49 @@ default_sort = "priority"
 
         std::fs::write(
             &cfg_path,
+            "editor = \"helix\"\n[theme]\npreset = \"gruvbox\"\n",
+        )
+        .unwrap();
+        assert!(app.reload_config_if_changed());
+        assert_eq!(app.theme, Theme::preset("gruvbox").unwrap());
+        assert_eq!(app.editor_label, "helix");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_config_reload_watches_imported_and_optional_files() {
+        let dir =
+            std::env::temp_dir().join(format!("roke_cfg_import_reload_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let theme_path = dir.join("theme.toml");
+        let optional_path = dir.join("local.toml");
+        let cfg_path = dir.join("config.toml");
+
+        std::fs::write(&theme_path, "[theme]\npreset = \"nord\"\n").unwrap();
+        std::fs::write(
+            &cfg_path,
+            "import = [\"theme.toml\", { path = \"local.toml\", optional = true }]\n",
+        )
+        .unwrap();
+
+        let cfg = AppConfig::load_or_default(&cfg_path).unwrap();
+        let mut app =
+            App::with_config_and_path(TaskStore::new_empty(), None, Some(cfg_path.clone()), cfg);
+        assert_eq!(app.theme, Theme::preset("nord").unwrap());
+        assert!(!app.reload_config_if_changed());
+
+        // Editing an imported file triggers hot reload even when config.toml is untouched.
+        std::fs::write(&theme_path, "[theme]\npreset = \"catppuccin\"\n").unwrap();
+        assert!(app.reload_config_if_changed());
+        assert_eq!(app.theme, Theme::preset("catppuccin").unwrap());
+        assert!(!app.reload_config_if_changed());
+
+        // Creating a previously missing optional imported file also triggers hot reload.
+        std::fs::write(
+            &optional_path,
             "editor = \"helix\"\n[theme]\npreset = \"gruvbox\"\n",
         )
         .unwrap();

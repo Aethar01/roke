@@ -213,6 +213,26 @@ client_secret_env = "ROKE_GOOGLE_CLIENT_SECRET" # or client_secret_cmd = "..."
 
 Run `roke --print-config` to see every available theme key and default value.
 
+### Importing other config files
+
+Split your config across multiple files (e.g. shared themes, machine-local overrides, or separate sync peer files) using `import` (or aliases `imports`, `include`, `includes`) at the top level or inside `[theme]` / `[sync]`:
+
+```toml
+# Relative paths resolve against the importing file's directory; `~/` is supported.
+import = [
+  "themes/catppuccin.toml",
+  "~/dotfiles/roke-peers.toml",
+  { path = "local.toml", optional = true }, # skipped if missing; hot-reloads if created later
+]
+
+editor = "nvim" # keys in the importing file override imported files
+```
+
+- **Merging & precedence**: Imports are applied in order (later imports override earlier ones, and the importing file overrides all of its imports). Tables like `[theme]` and `[sync]` deep-merge, and `[[sync.peers]]` combine across files (matching `name` replaces the earlier peer; an explicit `peers = []` clears inherited peers).
+- **Section-level & nested imports**: Imported files may import other files (circular imports are detected and rejected), and `[theme]` or `[sync]` can also declare their own `import = "..."`.
+- **Live reload**: Changes to any imported file hot-reload in an open TUI just like `config.toml`.
+- **Project-local `.roke.toml` safety**: `.roke.toml` may import relative files inside the same project directory, but cannot import outside the project root, override `editor`, or run shell commands.
+
 ### Project-local `.roke.toml` (shared team trackers)
 
 Drop a `.roke.toml` in a Git repository to override project defaults and point teammates at a shared remote tracker (CalDAV, Microsoft To Do, WebDAV, etc.) — even without committing `.roke.jsonl`:
