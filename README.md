@@ -17,6 +17,12 @@ Homebrew (macOS and Linux):
 brew install aethar01/tap/roke
 ```
 
+Arch Linux ([AUR](https://aur.archlinux.org/packages/roke)):
+
+```bash
+yay -S roke   # or paru -S roke
+```
+
 From source (Rust 1.75+):
 
 ```bash
